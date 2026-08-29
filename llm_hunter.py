@@ -140,6 +140,9 @@ def extract_content(text):
     Pull the assistant's text out of either a plain JSON response or an
     SSE stream (lines like `data: {...}`). `reasoning_content` is treated as
     internal metadata and is NEVER counted as a valid answer.
+
+    Returns an empty string if the body is non-JSON or doesn't contain a valid
+    choices structure (e.g. HTML error pages).
     """
     text = text or ""
     chunks = re.findall(r"data:\s*(\{.*?\})\s*$", text, re.M)
@@ -147,22 +150,31 @@ def extract_content(text):
     for ch in chunks:
         try:
             j = json.loads(ch)
-            c = j.get("choices", [{}])[0].get("delta", {}).get("content") or ""
-            if c:
-                collected.append(c)
+            choices = j.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
                 continue
-            c = j.get("choices", [{}])[0].get("message", {}).get("content") or ""
+            delta = choices[0].get("delta") or {}
+            msg = choices[0].get("message") or {}
+            c = delta.get("content") or msg.get("content") or ""
             if c:
                 collected.append(c)
         except Exception:
             continue
     if collected:
         return "".join(collected)
+
     try:
         j = json.loads(text)
-        return j.get("choices", [{}])[0].get("message", {}).get("content") or ""
+        if isinstance(j, dict):
+            choices = j.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                c = msg.get("content") or ""
+                return c if isinstance(c, str) else ""
     except Exception:
-        return text
+        pass
+
+    return ""
 
 
 def ping(provider, model):
@@ -242,31 +254,36 @@ def ping(provider, model):
 # Telegram alerting (optional)
 # --------------------------------------------------------------------------- #
 def tg_creds():
-    """Find the Telegram bot token + chat id from the running Hermes process env."""
-    import os
-    token, chat = None, None
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
+    """Find the Telegram bot token + chat id from process env or running Hermes process env."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat = os.environ.get("TELEGRAM_CHAT_ID")
+
+    if not token and Path("/proc").exists():
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                env = (p / "environ").read_text(errors="ignore")
+                if "TELEGRAM_BOT_TOKEN=" in env:
+                    token = dict(l.split("=", 1) for l in env.split("\0") if "=" in l).get("TELEGRAM_BOT_TOKEN")
+                    break
+            except Exception:
+                continue
+
+    if not chat:
         try:
-            env = (p / "environ").read_text(errors="ignore")
-            if "TELEGRAM_BOT_TOKEN=" in env:
-                token = dict(l.split("=", 1) for l in env.split("\0") if "=" in l).get("TELEGRAM_BOT_TOKEN")
-                break
+            db = sqlite3.connect(str(STATE_DB))
+            db.row_factory = sqlite3.Row
+            r = db.execute(
+                "SELECT chat_id FROM sessions WHERE source='telegram' AND chat_id IS NOT NULL "
+                "ORDER BY last_activity_at DESC LIMIT 1"
+            ).fetchone()
+            if r:
+                chat = r["chat_id"]
+            db.close()
         except Exception:
-            continue
-    try:
-        db = sqlite3.connect(str(STATE_DB))
-        db.row_factory = sqlite3.Row
-        r = db.execute(
-            "SELECT chat_id FROM sessions WHERE source='telegram' AND chat_id IS NOT NULL "
-            "ORDER BY last_activity_at DESC LIMIT 1"
-        ).fetchone()
-        if r:
-            chat = r["chat_id"]
-        db.close()
-    except Exception:
-        pass
+            pass
+
     return token, chat
 
 
@@ -353,8 +370,19 @@ def main():
 
     default_alive = default in [f"{p}/{m}" for p, m, _ in alive]
 
+    def matches_model(cfg_val, prov, mdl):
+        if not cfg_val:
+            return False
+        c_norm = cfg_val.lower().strip()
+        if c_norm.startswith("oc/"):
+            c_norm = c_norm[3:]
+        full_spec = f"{prov}/{mdl}".lower()
+        return c_norm == full_spec or c_norm == mdl.lower() or c_norm == f"oc/{mdl.lower()}"
+
+    default_alive = any(matches_model(default, p, m) for p, m, _ in alive)
+
     # 3. If the current default is alive AND already the best — do nothing.
-    if default_alive and default == best:
+    if default_alive and matches_model(default, best_prov, best_mdl):
         log.info(f"default {default} is best available and alive, nothing to do")
         return
 

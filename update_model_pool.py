@@ -101,8 +101,15 @@ async def ping_one(session, model_id):
             if resp.status != 200:
                 return (model_id, False, 0, time.time() - t0)
             data = await resp.json()
-            c = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-            return (model_id, bool(c.strip()), len(c.strip()), time.time() - t0)
+            if not isinstance(data, dict):
+                return (model_id, False, 0, time.time() - t0)
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                c = msg.get("content") or ""
+                if isinstance(c, str):
+                    return (model_id, bool(c.strip()), len(c.strip()), time.time() - t0)
+            return (model_id, False, 0, time.time() - t0)
     except Exception:
         return (model_id, False, 0, time.time() - t0)
 
@@ -175,6 +182,7 @@ def main():
         log.error("CANDIDATES block not found in hunter!")
         return
     src = src[:m.start()] + new_block + src[m.end():]
+    HUNTER_PATH.parent.mkdir(parents=True, exist_ok=True)
     HUNTER_PATH.write_text(src)
     log.info(f"=== updated CANDIDATES: {len(alive)} alive, best={alive[0][0]} ===")
 
